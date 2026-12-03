@@ -44,6 +44,9 @@ function normalizeKey(event: KeyboardEvent): string | null {
   ) {
     return code;
   }
+  if (code === "ShiftLeft" || code === "ShiftRight") {
+    return code;
+  }
   const lower = key?.toLowerCase();
   if (code === "Space" || key === " " || key === "Spacebar") {
     return "Space";
@@ -62,6 +65,9 @@ const JUMP_SPEED = 6.1;
 const GRAVITY = 20;
 /** 移动动画播放倍速：Sprint_Loop 一个循环 0.67s，按 7 单位/秒的移速取 1.8 减少滑步 */
 const RUN_TIME_SCALE = 1.8;
+/** 常规行走速度与动画倍速（Walk_Loop 一个循环 1.33s） */
+const WALK_SPEED = 2.8;
+const WALK_TIME_SCALE = 1.6;
 /** 滞空动画播放倍速，0.61s 的滞空里刚好完成一组收腿循环 */
 const JUMP_TIME_SCALE = 1.3;
 /** 落地缓冲动作压到的时长，之后淡回行走 / 待机 */
@@ -87,15 +93,22 @@ function approachAngle(current: number, target: number, k: number): number {
 function RunnerModel({
   mixerRef,
   walkActionRef,
+  runActionRef,
   idleActionRef,
   jumpActionRef,
   landActionRef,
+  attackActionsRef,
 }: {
   mixerRef: MutableRefObject<THREE.AnimationMixer | null>;
   walkActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  runActionRef: MutableRefObject<THREE.AnimationAction | null>;
   idleActionRef: MutableRefObject<THREE.AnimationAction | null>;
   jumpActionRef: MutableRefObject<THREE.AnimationAction | null>;
   landActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  attackActionsRef: MutableRefObject<{
+    jab: THREE.AnimationAction;
+    cross: THREE.AnimationAction;
+  } | null>;
 }) {
   const { scene, animations } = useGLTF(MODEL_URL);
 
@@ -130,12 +143,17 @@ function RunnerModel({
   // UAL1 的动画全部是原地动画（root 骨骼全程为 0），位移完全交给代码驱动，
   // 因此不需要像之前的 Mixamo 素材那样剔除根骨骼位移轨道。
   const clips = useMemo(() => {
-    // 移动速度是 7 单位/秒，用 Sprint_Loop 比 Walk_Loop 更贴合，减少滑步
-    const walk = findClip(animations, "Sprint_Loop") ?? findClip(animations, "Jog_Fwd_Loop");
+    // 常规移动用 Walk_Loop，按 Shift 冲刺时切到 Sprint_Loop（缺省退回 Jog）
+    const walk = findClip(animations, "Walk_Loop");
+    const run =
+      findClip(animations, "Sprint_Loop") ?? findClip(animations, "Jog_Fwd_Loop");
     const idle = findClip(animations, "Idle_Loop");
     const jump = findClip(animations, "Jump_Loop");
     const land = findClip(animations, "Jump_Land");
-    return { walk, idle, jump, land };
+    // 徒手连段：直拳 / 摆拳
+    const jab = findClip(animations, "Punch_Jab");
+    const cross = findClip(animations, "Punch_Cross");
+    return { walk, run, idle, jump, land, jab, cross };
   }, [animations]);
 
   useEffect(() => {
@@ -146,6 +164,13 @@ function RunnerModel({
     walkAction.play();
     walkAction.setEffectiveWeight(0);
     walkAction.setEffectiveTimeScale(0);
+
+    const runAction = clips.run ? mixer.clipAction(clips.run) : null;
+    if (runAction) {
+      runAction.play();
+      runAction.setEffectiveWeight(0);
+      runAction.setEffectiveTimeScale(0);
+    }
 
     const idleAction = mixer.clipAction(clips.idle);
     idleAction.play();
@@ -171,22 +196,49 @@ function RunnerModel({
       landAction.clampWhenFinished = true;
     }
 
+    let attackActions: { jab: THREE.AnimationAction; cross: THREE.AnimationAction } | null = null;
+    if (clips.jab && clips.cross) {
+      const jab = mixer.clipAction(clips.jab);
+      const cross = mixer.clipAction(clips.cross);
+      for (const action of [jab, cross]) {
+        action.play();
+        action.setEffectiveWeight(0);
+        action.setLoop(THREE.LoopOnce, 1);
+        action.clampWhenFinished = true;
+      }
+      attackActions = { jab, cross };
+    }
+
     mixerRef.current = mixer;
     walkActionRef.current = walkAction;
+    runActionRef.current = runAction;
     idleActionRef.current = idleAction;
     jumpActionRef.current = jumpAction;
     landActionRef.current = landAction;
+    attackActionsRef.current = attackActions;
 
     return () => {
       mixer.stopAllAction();
       mixer.uncacheRoot(scene);
       mixerRef.current = null;
       walkActionRef.current = null;
+      runActionRef.current = null;
       idleActionRef.current = null;
       jumpActionRef.current = null;
       landActionRef.current = null;
+      attackActionsRef.current = null;
     };
-  }, [scene, clips, mixerRef, walkActionRef, idleActionRef, jumpActionRef, landActionRef]);
+  }, [
+    scene,
+    clips,
+    mixerRef,
+    walkActionRef,
+    runActionRef,
+    idleActionRef,
+    jumpActionRef,
+    landActionRef,
+    attackActionsRef,
+  ]);
 
   return (
     <group scale={prepared.scale} position={[0, prepared.offsetY, 0]}>
@@ -226,14 +278,29 @@ export function PlayerAvatar() {
   const groupRef = useRef<THREE.Group>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const walkActionRef = useRef<THREE.AnimationAction | null>(null);
+  const runActionRef = useRef<THREE.AnimationAction | null>(null);
   const idleActionRef = useRef<THREE.AnimationAction | null>(null);
   const jumpActionRef = useRef<THREE.AnimationAction | null>(null);
   const landActionRef = useRef<THREE.AnimationAction | null>(null);
+  const attackActionsRef = useRef<{
+    jab: THREE.AnimationAction;
+    cross: THREE.AnimationAction;
+  } | null>(null);
   const walkBlend = useRef(0);
+  const runBlend = useRef(0);
   const jumpBlend = useRef(0);
   const landBlend = useRef(0);
   /** 落地缓冲已播放的时长；-1 表示当前没有在播 */
   const landTimer = useRef(-1);
+  /** 攻击连段状态 */
+  const attackQueued = useRef(false);
+  const comboQueued = useRef(false);
+  const attacking = useRef(false);
+  const attackTime = useRef(0);
+  const attackDuration = useRef(1);
+  const attackIndex = useRef(0);
+  const attackBlend = useRef(0);
+  const activeAttack = useRef<THREE.AnimationAction | null>(null);
   const keys = useRef<Set<string>>(new Set());
   const growth = useRef(0);
   const rimLightRef = useRef<THREE.PointLight>(null);
@@ -248,6 +315,12 @@ export function PlayerAvatar() {
 
   useEffect(() => {
     const onDown = (event: KeyboardEvent) => {
+      if (event.code === "KeyJ") {
+        // J：徒手攻击，连续按可接直拳 / 摆拳
+        event.preventDefault();
+        if (!event.repeat) attackQueued.current = true;
+        return;
+      }
       const code = normalizeKey(event);
       if (!code) return;
       if (code === "Space") {
@@ -305,13 +378,17 @@ export function PlayerAvatar() {
     }
 
     if (!materialized) {
-      // 回到第一人称时把跳跃状态清干净，避免带着速度切回第三人称
+      // 回到第一人称时把移动 / 跳跃 / 攻击状态清干净
       jumpQueued.current = false;
       verticalSpeed.current = 0;
       grounded.current = true;
       jumpBlend.current = 0;
       landBlend.current = 0;
       landTimer.current = -1;
+      attacking.current = false;
+      attackBlend.current = 0;
+      comboQueued.current = false;
+      activeAttack.current = null;
       return;
     }
 
@@ -320,7 +397,7 @@ export function PlayerAvatar() {
     // 空格起跳 + 重力落地
     if (jumpQueued.current) {
       jumpQueued.current = false;
-      if (grounded.current) {
+      if (grounded.current && !attacking.current) {
         verticalSpeed.current = JUMP_SPEED;
         grounded.current = false;
         // 从第一帧重新播放滞空循环
@@ -347,16 +424,54 @@ export function PlayerAvatar() {
 
     move.set(0, 0, 0);
     const pressed = keys.current;
+    const sprinting = pressed.has("ShiftLeft") || pressed.has("ShiftRight");
     if (pressed.has("KeyW") || pressed.has("ArrowUp")) move.add(forward);
     if (pressed.has("KeyS") || pressed.has("ArrowDown")) move.sub(forward);
     if (pressed.has("KeyD") || pressed.has("ArrowRight")) move.add(right);
     if (pressed.has("KeyA") || pressed.has("ArrowLeft")) move.sub(right);
 
+    // —— 徒手攻击：J 起手，攻击中再按可衔接下一段 ——
+    const startAttack = () => {
+      const actions = attackActionsRef.current;
+      if (!actions) return;
+      const action = attackIndex.current % 2 === 0 ? actions.jab : actions.cross;
+      attackIndex.current += 1;
+      action.reset();
+      action.setEffectiveTimeScale(1);
+      action.play();
+      activeAttack.current = action;
+      attackDuration.current = action.getClip().duration;
+      attackTime.current = 0;
+      attacking.current = true;
+    };
+
+    if (attackQueued.current) {
+      attackQueued.current = false;
+      if (grounded.current) {
+        if (!attacking.current) {
+          startAttack();
+        } else if (attackTime.current > attackDuration.current * 0.35) {
+          comboQueued.current = true;
+        }
+      }
+    }
+    if (attacking.current) {
+      attackTime.current += delta;
+      if (attackTime.current >= attackDuration.current) {
+        attacking.current = false;
+        if (comboQueued.current) {
+          comboQueued.current = false;
+          startAttack();
+        }
+      }
+    }
+
     const walking = move.lengthSq() > 1e-6;
 
-    if (walking) {
+    if (walking && !attacking.current) {
       move.normalize();
-      player.position.addScaledVector(move, PLAYER_SPEED * delta);
+      const speed = sprinting ? PLAYER_SPEED : WALK_SPEED;
+      player.position.addScaledVector(move, speed * delta);
       clampToPlaza(player.position);
     }
 
@@ -371,24 +486,28 @@ export function PlayerAvatar() {
           targetYaw,
           1 - Math.exp(-delta * 14),
         );
-      } else if (walking) {
+      } else if (walking && !attacking.current) {
         group.rotation.y = Math.atan2(move.x, move.z);
       }
       group.position.copy(player.position);
     }
 
-    // 待机 / 移动 / 滞空 / 落地缓冲四段动作平滑混合。
-    // 落地时播一段 Jump_Land 作为缓冲，随后淡回移动或待机，不会定格在收腿姿势。
+    // 待机 / 走 / 跑 / 滞空 / 落地 / 攻击按权重混合，总和始终归一，不会闪 A-pose。
     const walkAction = walkActionRef.current;
+    const runAction = runActionRef.current;
     const idleAction = idleActionRef.current;
     const jumpAction = jumpActionRef.current;
     const landAction = landActionRef.current;
+    const attackActions = attackActionsRef.current;
     const mixer = mixerRef.current;
     if (walkAction && idleAction) {
       const airborne = !grounded.current;
+      const moving = walking && !airborne && !attacking.current;
 
-      const walkTarget = walking && !airborne ? 1 : 0;
+      const walkTarget = moving ? 1 : 0;
       walkBlend.current += (walkTarget - walkBlend.current) * (1 - Math.exp(-delta * 10));
+      runBlend.current +=
+        ((sprinting && moving ? 1 : 0) - runBlend.current) * (1 - Math.exp(-delta * 12));
       jumpBlend.current +=
         ((airborne ? 1 : 0) - jumpBlend.current) * (1 - Math.exp(-delta * 18));
 
@@ -405,16 +524,39 @@ export function PlayerAvatar() {
       landBlend.current +=
         (landTarget - landBlend.current) * (1 - Math.exp(-delta * 16));
 
+      // 攻击权重：起手快速淡入，收招后淡出
+      attackBlend.current +=
+        ((attacking.current ? 1 : 0) - attackBlend.current) * (1 - Math.exp(-delta * 20));
+      if (!attacking.current && attackBlend.current < 0.01) {
+        attackBlend.current = 0;
+        activeAttack.current = null;
+      }
+
       const walkWeight = walkBlend.current < 0.005 ? 0 : walkBlend.current;
       const jumpWeight = jumpBlend.current < 0.005 ? 0 : jumpBlend.current;
       const landWeight = landBlend.current < 0.005 ? 0 : landBlend.current;
-      const locoWeight = Math.max(0, 1 - jumpWeight - landWeight);
+      const attackWeight = attackBlend.current < 0.005 ? 0 : attackBlend.current;
+      const locoWeight = Math.max(0, 1 - jumpWeight - landWeight - attackWeight);
+      // 没有跑步片段时，走跑混合权重全部给走路
+      const runRatio = runAction ? runBlend.current : 0;
 
-      walkAction.setEffectiveWeight(walkWeight * locoWeight);
-      walkAction.setEffectiveTimeScale(walking && !airborne ? RUN_TIME_SCALE : 0);
+      walkAction.setEffectiveWeight(walkWeight * (1 - runRatio) * locoWeight);
+      walkAction.setEffectiveTimeScale(moving ? WALK_TIME_SCALE : 0);
+      if (runAction) {
+        runAction.setEffectiveWeight(walkWeight * runRatio * locoWeight);
+        runAction.setEffectiveTimeScale(moving ? RUN_TIME_SCALE : 0);
+      }
       idleAction.setEffectiveWeight((1 - walkWeight) * locoWeight);
       if (jumpAction) jumpAction.setEffectiveWeight(jumpWeight);
       if (landAction) landAction.setEffectiveWeight(landWeight);
+      if (attackActions) {
+        attackActions.jab.setEffectiveWeight(
+          activeAttack.current === attackActions.jab ? attackWeight : 0,
+        );
+        attackActions.cross.setEffectiveWeight(
+          activeAttack.current === attackActions.cross ? attackWeight : 0,
+        );
+      }
     }
     if (mixer) mixer.update(delta);
   });
@@ -434,9 +576,11 @@ export function PlayerAvatar() {
           <RunnerModel
             mixerRef={mixerRef}
             walkActionRef={walkActionRef}
+            runActionRef={runActionRef}
             idleActionRef={idleActionRef}
             jumpActionRef={jumpActionRef}
             landActionRef={landActionRef}
+            attackActionsRef={attackActionsRef}
           />
         </Suspense>
       </group>
