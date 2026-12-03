@@ -77,6 +77,16 @@ function createStandingClip(source: THREE.AnimationClip): THREE.AnimationClip {
 }
 
 /**
+ * 把当前角度沿最短方向逼近目标角度。
+ * 经典模式下角色转向镜头方向时用它做平滑转身，避免转身瞬间甩头。
+ */
+function approachAngle(current: number, target: number, k: number): number {
+  const TAU = Math.PI * 2;
+  const diff = (((target - current + Math.PI) % TAU) + TAU) % TAU - Math.PI;
+  return current + diff * k;
+}
+
+/**
  * 加载 GLB 并就地改造：
  * - 缩放到 PLAYER_HEIGHT，脚底对齐 y = 0
  * - 保留模型自带的蒙皮与材质（贴图已内嵌在 GLB 里）
@@ -195,6 +205,7 @@ function RunnerModel({
  */
 export function PlayerAvatar() {
   const cameraMode = useGodSpaceStore((s) => s.cameraMode);
+  const controlMode = useGodSpaceStore((s) => s.controlMode);
   const { camera } = useThree();
   const groupRef = useRef<THREE.Group>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
@@ -317,10 +328,24 @@ export function PlayerAvatar() {
       move.normalize();
       player.position.addScaledVector(move, PLAYER_SPEED * delta);
       clampToPlaza(player.position);
-      if (group) group.rotation.y = Math.atan2(move.x, move.z);
     }
 
-    if (group) group.position.copy(player.position);
+    // 朝向：
+    // - 动作模式：角色朝移动方向转身（WASD 相对镜头）
+    // - 经典模式：角色始终面向镜头正前方，A/D 侧移、S 后退
+    if (group) {
+      if (controlMode === "classic") {
+        const targetYaw = Math.atan2(forward.x, forward.z);
+        group.rotation.y = approachAngle(
+          group.rotation.y,
+          targetYaw,
+          1 - Math.exp(-delta * 14),
+        );
+      } else if (walking) {
+        group.rotation.y = Math.atan2(move.x, move.z);
+      }
+      group.position.copy(player.position);
+    }
 
     // 走路 / 站立两段动作按移动状态平滑混合：
     // 走起来淡入行走动画，停下后淡回「起始站姿」，不会定格在迈步半途。

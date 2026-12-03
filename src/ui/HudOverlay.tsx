@@ -10,9 +10,10 @@ export function HudOverlay() {
   const points = useGodSpaceStore((s) => s.points);
   const status = useGodSpaceStore((s) => s.status);
   const cameraMode = useGodSpaceStore((s) => s.cameraMode);
-  const autoLook = useGodSpaceStore((s) => s.autoLook);
-  const setAutoLook = useGodSpaceStore((s) => s.setAutoLook);
+  const controlMode = useGodSpaceStore((s) => s.controlMode);
+  const setControlMode = useGodSpaceStore((s) => s.setControlMode);
   const materialized = cameraMode === "third-person";
+  const actionMode = controlMode === "action";
 
   const shownPoints = useRollingNumber(points, true);
   const [hintVisible, setHintVisible] = useState(true);
@@ -39,12 +40,12 @@ export function HudOverlay() {
     };
   }, []);
 
-  // 每次切换视角都重新给出该阶段的操作提示
+  // 每次切换视角或操作模式都重新给出当前的操作提示
   useEffect(() => {
     setHintVisible(true);
     const timer = window.setTimeout(() => setHintVisible(false), HINT_VISIBLE_MS);
     return () => window.clearTimeout(timer);
-  }, [cameraMode]);
+  }, [cameraMode, controlMode]);
 
   return (
     <>
@@ -66,32 +67,46 @@ export function HudOverlay() {
       </div>
 
       {materialized && (
-        <button
-          type="button"
-          onClick={() => setAutoLook(!autoLook)}
-          aria-pressed={autoLook}
-          title={autoLook ? "关闭后可用左/右键拖拽旋转视角" : "开启后移动鼠标即可旋转视角"}
-          className={[
-            "anim-fade-in pointer-events-auto absolute right-[5vmin] top-[5vmin] z-20",
-            "flex items-center gap-2.5 font-mono text-[10px] tracking-[0.2em]",
-            "text-god/45 transition-colors hover:text-god/85",
-          ].join(" ")}
-        >
-          <span>鼠标视角</span>
-          <span
-            className={[
-              "relative h-[14px] w-[26px] rounded-full border transition-colors duration-300",
-              autoLook ? "border-god/50 bg-god/20" : "border-god/25 bg-transparent",
-            ].join(" ")}
-          >
-            <span
-              className={[
-                "absolute top-1/2 h-[8px] w-[8px] -translate-y-1/2 rounded-full transition-all duration-300",
-                autoLook ? "left-[15px] bg-god/90" : "left-[3px] bg-god/40",
-              ].join(" ")}
-            />
+        <div className="anim-fade-in pointer-events-auto absolute right-[5vmin] top-[5vmin] z-20 flex flex-col items-end gap-2.5 font-mono text-[10px] tracking-[0.2em]">
+          <span className="text-god/35" title="快捷键 V 也可切换">
+            操作模式 · V
           </span>
-        </button>
+          <div
+            className="flex overflow-hidden rounded-full border border-god/20"
+            role="group"
+            aria-label="操作模式"
+          >
+            {(
+              [
+                { id: "action", label: "动作" },
+                { id: "classic", label: "经典" },
+              ] as const
+            ).map((mode) => {
+              const active = controlMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => setControlMode(mode.id)}
+                  aria-pressed={active}
+                  title={
+                    mode.id === "action"
+                      ? "动作模式：移动鼠标转视角，角色朝移动方向转身"
+                      : "经典模式：光标自由，拖拽转视角，角色面向镜头、S 后退"
+                  }
+                  className={[
+                    "px-3 py-1.5 transition-colors duration-200",
+                    active
+                      ? "bg-god/15 text-god/95"
+                      : "text-god/40 hover:text-god/80",
+                  ].join(" ")}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       <div
@@ -103,11 +118,21 @@ export function HudOverlay() {
         ].join(" ")}
       >
         {materialized ? (
-          <>
-            <div>{autoLook ? "移动鼠标 · 环绕观察" : "左/右键拖拽 · 环绕观察"}</div>
-            {finePointer && <div>滚轮 · 推近拉远</div>}
-            <div>WASD · 移动</div>
-          </>
+          actionMode ? (
+            <>
+              <div>移动鼠标 · 环绕观察</div>
+              {finePointer && <div>滚轮 · 推近拉远</div>}
+              <div>WASD · 移动</div>
+              <div>Alt · 释放光标</div>
+            </>
+          ) : (
+            <>
+              <div>左/右键拖拽 · 环绕观察</div>
+              {finePointer && <div>滚轮 · 推近拉远</div>}
+              <div>WASD · 移动（S 后退）</div>
+              <div>V · 切换操作模式</div>
+            </>
+          )
         ) : (
           <div>点击光球 · 唤醒主神</div>
         )}

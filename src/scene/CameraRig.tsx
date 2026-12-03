@@ -42,7 +42,7 @@ const MOUSE_PITCH = 0.0022;
 export function CameraRig() {
   const phase = useGodSpaceStore((s) => s.phase);
   const cameraMode = useGodSpaceStore((s) => s.cameraMode);
-  const autoLook = useGodSpaceStore((s) => s.autoLook);
+  const controlMode = useGodSpaceStore((s) => s.controlMode);
   const { camera, gl } = useThree();
 
   const orbitPosition = useRef(new THREE.Vector3());
@@ -64,7 +64,8 @@ export function CameraRig() {
     const requestLock = () => {
       const state = useGodSpaceStore.getState();
       if (state.phase !== "space" || state.cameraMode !== "third-person") return;
-      if (!state.autoLook) return;
+      // 指针锁定只属于「动作模式」；经典模式保留自由光标
+      if (state.controlMode !== "action") return;
       if (altHeld.current) return;
       if (document.pointerLockElement === canvas) return;
 
@@ -95,8 +96,8 @@ export function CameraRig() {
     };
 
     // 未锁定时的拖拽视角：
-    // - 「鼠标视角」关闭后，左键 / 右键都可以拖动
-    // - 开启时保留右键拖拽，作为 Alt 临时释放光标后的兜底
+    // - 动作模式下，Alt 临时释放光标后仍可右键拖拽作为兜底
+    // - 经典模式下，左键 / 右键都可以按住拖动旋转视角
     let dragging = false;
     let dragPointerId = -1;
     let lastX = 0;
@@ -109,7 +110,7 @@ export function CameraRig() {
       if (state.phase !== "space" || state.cameraMode !== "third-person") return;
       if (document.pointerLockElement === canvas) return;
       if (event.button !== 0 && event.button !== 2) return;
-      if (state.autoLook && event.button !== 2) return;
+      if (state.controlMode === "action" && event.button !== 2) return;
       // 阻止默认行为：右键不再弹菜单，左键也不会开始选中文本
       event.preventDefault();
       dragging = true;
@@ -176,6 +177,14 @@ export function CameraRig() {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      // V：随时在动作模式 / 经典模式之间切换
+      if (event.code === "KeyV" && !event.repeat) {
+        const state = useGodSpaceStore.getState();
+        if (state.phase === "space" && state.cameraMode === "third-person") {
+          state.toggleControlMode();
+        }
+        return;
+      }
       if (event.key !== "Alt") return;
       altHeld.current = true;
       event.preventDefault();
@@ -221,12 +230,27 @@ export function CameraRig() {
     }
   }, [cameraMode]);
 
-  // 关闭「鼠标自动控制视角」时立即交还光标，改由右键拖拽旋转
+  // 进入动作模式时立刻接管鼠标：点击 HUD 切换按钮 / 点击光球都发生用户手势内
   useEffect(() => {
-    if (!autoLook && document.pointerLockElement) {
+    if (cameraMode !== "third-person" || controlMode !== "action") return;
+    const canvas = gl.domElement;
+    if (document.pointerLockElement === canvas) return;
+    try {
+      const result = canvas.requestPointerLock() as unknown as
+        | Promise<void>
+        | undefined;
+      result?.catch?.(() => {});
+    } catch {
+      // 拿不到锁就等下一次画布点击
+    }
+  }, [cameraMode, controlMode, gl]);
+
+  // 切到经典模式时立即交还光标，改由拖拽旋转
+  useEffect(() => {
+    if (controlMode !== "action" && document.pointerLockElement) {
       document.exitPointerLock();
     }
-  }, [autoLook]);
+  }, [controlMode]);
 
   useFrame((_, rawDelta) => {
     const delta = Math.min(rawDelta, 0.05);
