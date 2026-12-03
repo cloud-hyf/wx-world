@@ -1,0 +1,165 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --void: #030408;
+  --ash: #1a1d24;
+  --god: #eaf2ff;
+  --aether: #7fb2ff;
+  --verdict: #ff3b30;
+
+  color-scheme: dark;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--void);
+}
+
+body {
+  overflow: hidden;
+  color: var(--god);
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-weight: 300;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+/* 原生光标只在设备支持悬停时隐藏，触摸设备保留系统行为 */
+@media (hover: hover) and (pointer: fine) {
+  .cursor-hidden,
+  .cursor-hidden * {
+    cursor: none;
+  }
+}
+
+::selection {
+  background: rgba(127, 178, 255, 0.28);
+  color: var(--god);
+}
+
+@layer utilities {
+  .text-glow {
+    text-shadow: 0 0 18px rgba(234, 242, 255, 0.35);
+  }
+
+  .hairline {
+    border: 1px solid rgba(234, 242, 255, 0.16);
+  }
+}
+
+/* ---------------------------------------------------------------- 动画 */
+
+@keyframes line-in {
+  from {
+    opacity: 0;
+    filter: blur(6px);
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes fade-out-up {
+  from {
+    opacity: 1;
+    filter: blur(0);
+  }
+  to {
+    opacity: 0;
+    filter: blur(8px);
+  }
+}
+
+@keyframes caret {
+  0%,
+  46% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes grain-shift {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  25% {
+    transform: translate3d(-2%, 1%, 0);
+  }
+  50% {
+    transform: translate3d(1%, -2%, 0);
+  }
+  75% {
+    transform: translate3d(-1%, -1%, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.78;
+  }
+}
+
+.anim-line-in {
+  animation: line-in 620ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-fade-in {
+  animation: fade-in 700ms ease-out both;
+}
+
+.anim-fade-out-up {
+  animation: fade-out-up 700ms ease-in both;
+}
+
+.anim-caret {
+  animation: caret 1s steps(1, end) infinite;
+}
+
+.anim-breathe {
+  animation: breathe 3.4s ease-in-out infinite;
+}
+
+.anim-grain {
+  animation: grain-shift 900ms steps(4, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-line-in,
+  .anim-fade-in,
+  .anim-fade-out-up,
+  .anim-breathe,
+  .anim-grain {
+    animation: none;
+  }
+}
