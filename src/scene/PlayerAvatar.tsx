@@ -15,6 +15,8 @@ const UP = new THREE.Vector3(0, 1, 0);
 
 /** 轮回者模型（含 Mixamo 骨骼与行走动画） */
 const MODEL_URL = new URL("../ui/glb/role_player.glb", import.meta.url).href;
+/** 跳跃动画（纯骨骼，与 role_player 同一套 Mixamo 骨架） */
+const JUMP_URL = new URL("../ui/glb/jump.glb", import.meta.url).href;
 
 /**
  * 把一次键盘事件归一到 WASD / 方向键的规范码。
@@ -52,6 +54,8 @@ function normalizeKey(event: KeyboardEvent): string | null {
 /** 起跳初速度与重力：约 0.93 个单位的跳跃高度 */
 const JUMP_SPEED = 6.1;
 const GRAVITY = 20;
+/** 一次完整跳跃的滞空时间，用来把 1.93s 的跳跃动画压进这段物理时间 */
+const AIR_TIME = (2 * JUMP_SPEED) / GRAVITY;
 
 /**
  * 用行走动画的第一帧做一段静止的「站立」动画。
@@ -77,6 +81,26 @@ function createStandingClip(source: THREE.AnimationClip): THREE.AnimationClip {
 }
 
 /**
+ * 把 jump.glb 的动画整理成可直接在 role_player 骨架上播放的片段。
+ *
+ * jump.glb 与 role_player 是同一套 Mixamo 骨架（65 根骨骼、命名一致、静止姿态一致），
+ * 唯一差别是 jump.glb 的 Armature 带 0.01 缩放，所以它的骨骼位移是厘米级 ——
+ * 这里把 position 轨道统一乘 0.01 换算回米；位移轨道照例剔除，跳跃位移由物理驱动。
+ */
+function createJumpClip(source: THREE.AnimationClip): THREE.AnimationClip {
+  const tracks: THREE.KeyframeTrack[] = [];
+  for (const track of source.tracks) {
+    if (/Hips\.position$/.test(track.name)) continue;
+    const cloned = track.clone();
+    if (/\.position$/.test(cloned.name)) {
+      for (let i = 0; i < cloned.values.length; i++) cloned.values[i] *= 0.01;
+    }
+    tracks.push(cloned);
+  }
+  return new THREE.AnimationClip("jump", source.duration, tracks);
+}
+
+/**
  * 把当前角度沿最短方向逼近目标角度。
  * 经典模式下角色转向镜头方向时用它做平滑转身，避免转身瞬间甩头。
  */
@@ -97,12 +121,16 @@ function RunnerModel({
   mixerRef,
   walkActionRef,
   idleActionRef,
+  jumpActionRef,
 }: {
   mixerRef: MutableRefObject<THREE.AnimationMixer | null>;
   walkActionRef: MutableRefObject<THREE.AnimationAction | null>;
   idleActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  jumpActionRef: MutableRefObject<THREE.AnimationAction | null>;
 }) {
   const { scene, animations } = useGLTF(MODEL_URL);
+  // 跳跃文件只有骨架和动画，没有网格；在同一个 mixer 里按骨骼名绑定即可
+  const { animations: jumpAnimations } = useGLTF(JUMP_URL);
 
   const prepared = useMemo(() => {
     scene.updateMatrixWorld(true);
@@ -146,6 +174,12 @@ function RunnerModel({
     );
   }, [animations]);
 
+  const jumpClip = useMemo(() => {
+    const source = jumpAnimations[0];
+    if (!source) return null;
+    return createJumpClip(source);
+  }, [jumpAnimations]);
+
   useEffect(() => {
     if (!walkClip) return;
     const mixer = new THREE.AnimationMixer(scene);
@@ -159,9 +193,21 @@ function RunnerModel({
     idleAction.play();
     idleAction.setEffectiveWeight(1);
 
+    let jumpAction: THREE.AnimationAction | null = null;
+    if (jumpClip) {
+      jumpAction = mixer.clipAction(jumpClip);
+      jumpAction.play();
+      jumpAction.setEffectiveWeight(0);
+      // 动画原速 1.93s，物理滞空只有 0.61s：整体加速，落地时正好播完
+      jumpAction.setEffectiveTimeScale(jumpClip.duration / AIR_TIME);
+      jumpAction.setLoop(THREE.LoopOnce, 1);
+      jumpAction.clampWhenFinished = true;
+    }
+
     mixerRef.current = mixer;
     walkActionRef.current = walkAction;
     idleActionRef.current = idleAction;
+    jumpActionRef.current = jumpAction;
 
     return () => {
       mixer.stopAllAction();
@@ -169,8 +215,9 @@ function RunnerModel({
       mixerRef.current = null;
       walkActionRef.current = null;
       idleActionRef.current = null;
+      jumpActionRef.current = null;
     };
-  }, [scene, walkClip, mixerRef, walkActionRef, idleActionRef]);
+  }, [scene, walkClip, jumpClip, mixerRef, walkActionRef, idleActionRef, jumpActionRef]);
 
   return (
     <group scale={prepared.scale} position={[0, prepared.offsetY, 0]}>
@@ -211,7 +258,9 @@ export function PlayerAvatar() {
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const walkActionRef = useRef<THREE.AnimationAction | null>(null);
   const idleActionRef = useRef<THREE.AnimationAction | null>(null);
+  const jumpActionRef = useRef<THREE.AnimationAction | null>(null);
   const walkBlend = useRef(0);
+  const jumpBlend = useRef(0);
   const keys = useRef<Set<string>>(new Set());
   const growth = useRef(0);
   const rimLightRef = useRef<THREE.PointLight>(null);
@@ -287,6 +336,7 @@ export function PlayerAvatar() {
       jumpQueued.current = false;
       verticalSpeed.current = 0;
       grounded.current = true;
+      jumpBlend.current = 0;
       return;
     }
 
@@ -296,6 +346,8 @@ export function PlayerAvatar() {
       if (grounded.current) {
         verticalSpeed.current = JUMP_SPEED;
         grounded.current = false;
+        // 从第一帧重新播放加速后的跳跃动画
+        jumpActionRef.current?.reset().play();
       }
     }
     if (!grounded.current) {
@@ -347,18 +399,27 @@ export function PlayerAvatar() {
       group.position.copy(player.position);
     }
 
-    // 走路 / 站立两段动作按移动状态平滑混合：
-    // 走起来淡入行走动画，停下后淡回「起始站姿」，不会定格在迈步半途。
+    // 走路 / 跳跃 / 站立三段动作按状态平滑混合：
+    // 滞空时跳跃动画接管，落地后与行走 / 站姿交叉淡出，不会定格在迈步或滞空姿势。
     const walkAction = walkActionRef.current;
     const idleAction = idleActionRef.current;
+    const jumpAction = jumpActionRef.current;
     const mixer = mixerRef.current;
     if (walkAction && idleAction) {
-      const target = walking ? 1 : 0;
-      walkBlend.current += (target - walkBlend.current) * (1 - Math.exp(-delta * 10));
-      const weight = walkBlend.current < 0.005 ? 0 : walkBlend.current;
-      walkAction.setEffectiveWeight(weight);
-      walkAction.setEffectiveTimeScale(walking ? 1 : 0);
-      idleAction.setEffectiveWeight(1 - weight);
+      const airborne = !grounded.current;
+
+      const walkTarget = walking && !airborne ? 1 : 0;
+      walkBlend.current += (walkTarget - walkBlend.current) * (1 - Math.exp(-delta * 10));
+      jumpBlend.current +=
+        ((airborne ? 1 : 0) - jumpBlend.current) * (1 - Math.exp(-delta * 18));
+
+      const walkWeight = walkBlend.current < 0.005 ? 0 : walkBlend.current;
+      const jumpWeight = jumpBlend.current < 0.005 ? 0 : jumpBlend.current;
+
+      walkAction.setEffectiveWeight(walkWeight * (1 - jumpWeight));
+      walkAction.setEffectiveTimeScale(walking && !airborne ? 1 : 0);
+      idleAction.setEffectiveWeight((1 - walkWeight) * (1 - jumpWeight));
+      if (jumpAction) jumpAction.setEffectiveWeight(jumpWeight);
     }
     if (mixer) mixer.update(delta);
   });
@@ -379,6 +440,7 @@ export function PlayerAvatar() {
             mixerRef={mixerRef}
             walkActionRef={walkActionRef}
             idleActionRef={idleActionRef}
+            jumpActionRef={jumpActionRef}
           />
         </Suspense>
       </group>
@@ -387,3 +449,4 @@ export function PlayerAvatar() {
 }
 
 useGLTF.preload(MODEL_URL);
+useGLTF.preload(JUMP_URL);
