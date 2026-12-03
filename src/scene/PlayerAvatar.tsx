@@ -13,10 +13,16 @@ import {
 
 const UP = new THREE.Vector3(0, 1, 0);
 
-/** 轮回者模型（含 Mixamo 骨骼与行走动画） */
-const MODEL_URL = new URL("../ui/glb/role_player.glb", import.meta.url).href;
-/** 跳跃动画（纯骨骼，与 role_player 同一套 Mixamo 骨架） */
-const JUMP_URL = new URL("../ui/glb/jump.glb", import.meta.url).href;
+/** 轮回者模型：Unreal Animation Library 标准人偶（单骨架 + 43 条命名动画） */
+const MODEL_URL = new URL("../ui/glb/UAL1_Standard.glb", import.meta.url).href;
+
+/** 从动画库里按名字取片段 */
+function findClip(
+  clips: THREE.AnimationClip[],
+  name: string,
+): THREE.AnimationClip | null {
+  return clips.find((clip) => clip.name === name) ?? null;
+}
 
 /**
  * 把一次键盘事件归一到 WASD / 方向键的规范码。
@@ -54,51 +60,12 @@ function normalizeKey(event: KeyboardEvent): string | null {
 /** 起跳初速度与重力：约 0.93 个单位的跳跃高度 */
 const JUMP_SPEED = 6.1;
 const GRAVITY = 20;
-/** 一次完整跳跃的滞空时间，用来把 1.93s 的跳跃动画压进这段物理时间 */
-const AIR_TIME = (2 * JUMP_SPEED) / GRAVITY;
-
-/**
- * 用行走动画的第一帧做一段静止的「站立」动画。
- *
- * 模型只带了行走这一条动画，没有待机动作；停下时若只是把播放速度压到 0，
- * 人会定格在一个迈步的半途姿势上。这里把首帧抽出来做成静止片段，
- * 停下时淡入它，人物就回到刚实体化时的站姿。
- */
-function createStandingClip(source: THREE.AnimationClip): THREE.AnimationClip {
-  const clip = source.clone();
-  clip.name = "standing";
-  for (const track of clip.tracks) {
-    const stride = track.getValueSize();
-    const first = track.values.slice(0, stride);
-    const values = new Float32Array(stride * 2);
-    values.set(first, 0);
-    values.set(first, stride);
-    track.times = new Float32Array([0, 1]);
-    track.values = values;
-  }
-  clip.resetDuration();
-  return clip;
-}
-
-/**
- * 把 jump.glb 的动画整理成可直接在 role_player 骨架上播放的片段。
- *
- * jump.glb 与 role_player 是同一套 Mixamo 骨架（65 根骨骼、命名一致、静止姿态一致），
- * 唯一差别是 jump.glb 的 Armature 带 0.01 缩放，所以它的骨骼位移是厘米级 ——
- * 这里把 position 轨道统一乘 0.01 换算回米；位移轨道照例剔除，跳跃位移由物理驱动。
- */
-function createJumpClip(source: THREE.AnimationClip): THREE.AnimationClip {
-  const tracks: THREE.KeyframeTrack[] = [];
-  for (const track of source.tracks) {
-    if (/Hips\.position$/.test(track.name)) continue;
-    const cloned = track.clone();
-    if (/\.position$/.test(cloned.name)) {
-      for (let i = 0; i < cloned.values.length; i++) cloned.values[i] *= 0.01;
-    }
-    tracks.push(cloned);
-  }
-  return new THREE.AnimationClip("jump", source.duration, tracks);
-}
+/** 移动动画播放倍速：Sprint_Loop 一个循环 0.67s，按 7 单位/秒的移速取 1.8 减少滑步 */
+const RUN_TIME_SCALE = 1.8;
+/** 滞空动画播放倍速，0.61s 的滞空里刚好完成一组收腿循环 */
+const JUMP_TIME_SCALE = 1.3;
+/** 落地缓冲动作压到的时长，之后淡回行走 / 待机 */
+const LAND_TIME = 0.5;
 
 /**
  * 把当前角度沿最短方向逼近目标角度。
@@ -114,7 +81,7 @@ function approachAngle(current: number, target: number, k: number): number {
  * 加载 GLB 并就地改造：
  * - 缩放到 PLAYER_HEIGHT，脚底对齐 y = 0
  * - 保留模型自带的蒙皮与材质（贴图已内嵌在 GLB 里）
- * - 行走动画与站立姿态两条动作交给 AnimationMixer 混合
+ * - 待机 / 移动 / 滞空 / 落地四段动作交给 AnimationMixer 混合
  * - 关闭 raycast，免得挡住主神光球的点击
  */
 function RunnerModel({
@@ -122,22 +89,21 @@ function RunnerModel({
   walkActionRef,
   idleActionRef,
   jumpActionRef,
+  landActionRef,
 }: {
   mixerRef: MutableRefObject<THREE.AnimationMixer | null>;
   walkActionRef: MutableRefObject<THREE.AnimationAction | null>;
   idleActionRef: MutableRefObject<THREE.AnimationAction | null>;
   jumpActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  landActionRef: MutableRefObject<THREE.AnimationAction | null>;
 }) {
   const { scene, animations } = useGLTF(MODEL_URL);
-  // 跳跃文件只有骨架和动画，没有网格；在同一个 mixer 里按骨骼名绑定即可
-  const { animations: jumpAnimations } = useGLTF(JUMP_URL);
 
   const prepared = useMemo(() => {
     scene.updateMatrixWorld(true);
     // 这个模型带蒙皮，且骨架节点（Armature）带 90° 旋转：
-    // 直接量几何包围盒会把「躺下的绑定姿态」当成真实尺寸（高度只有 0.44），
-    // 缩放出 4 倍大的人，相机直接钻进模型内部什么也看不到。
-    // 先让骨架矩阵就位，再按蒙皮后的顶点精确量一次，才拿到真实高度 1.83。
+    // 直接量几何包围盒会把「躺下的绑定姿态」当成真实尺寸，
+    // 按它缩放会得到比例离谱的人。先让骨架矩阵就位，再按蒙皮后的顶点量一次真实高度。
     scene.traverse((object) => {
       const skinned = object as THREE.SkinnedMesh;
       if (skinned.isSkinnedMesh) skinned.skeleton.update();
@@ -161,53 +127,55 @@ function RunnerModel({
     return { scale, offsetY: -box.min.y * scale, ringOuter };
   }, [scene]);
 
-  // 这段 Mixamo 动画把根骨骼（Hips）的位移也烘焙了进来，且数值空间与 glTF 节点不一致：
-  // 直接播放会把人拽到地下约 2.6 个单位，还会持续高速漂移（0.9 秒跑了 150 个单位）。
-  // 人物位移本来就由代码驱动，这里去掉根骨骼位移轨道，只保留旋转，让人在原地走。
-  const walkClip = useMemo(() => {
-    const source = animations[0];
-    if (!source) return null;
-    return new THREE.AnimationClip(
-      source.name,
-      source.duration,
-      source.tracks.filter((track) => !/Hips\.position$/.test(track.name)),
-    );
+  // UAL1 的动画全部是原地动画（root 骨骼全程为 0），位移完全交给代码驱动，
+  // 因此不需要像之前的 Mixamo 素材那样剔除根骨骼位移轨道。
+  const clips = useMemo(() => {
+    // 移动速度是 7 单位/秒，用 Sprint_Loop 比 Walk_Loop 更贴合，减少滑步
+    const walk = findClip(animations, "Sprint_Loop") ?? findClip(animations, "Jog_Fwd_Loop");
+    const idle = findClip(animations, "Idle_Loop");
+    const jump = findClip(animations, "Jump_Loop");
+    const land = findClip(animations, "Jump_Land");
+    return { walk, idle, jump, land };
   }, [animations]);
 
-  const jumpClip = useMemo(() => {
-    const source = jumpAnimations[0];
-    if (!source) return null;
-    return createJumpClip(source);
-  }, [jumpAnimations]);
-
   useEffect(() => {
-    if (!walkClip) return;
+    if (!clips.walk || !clips.idle) return;
     const mixer = new THREE.AnimationMixer(scene);
 
-    const walkAction = mixer.clipAction(walkClip);
+    const walkAction = mixer.clipAction(clips.walk);
     walkAction.play();
     walkAction.setEffectiveWeight(0);
     walkAction.setEffectiveTimeScale(0);
 
-    const idleAction = mixer.clipAction(createStandingClip(walkClip));
+    const idleAction = mixer.clipAction(clips.idle);
     idleAction.play();
     idleAction.setEffectiveWeight(1);
 
     let jumpAction: THREE.AnimationAction | null = null;
-    if (jumpClip) {
-      jumpAction = mixer.clipAction(jumpClip);
+    if (clips.jump) {
+      jumpAction = mixer.clipAction(clips.jump);
       jumpAction.play();
       jumpAction.setEffectiveWeight(0);
-      // 动画原速 1.93s，物理滞空只有 0.61s：整体加速，落地时正好播完
-      jumpAction.setEffectiveTimeScale(jumpClip.duration / AIR_TIME);
-      jumpAction.setLoop(THREE.LoopOnce, 1);
-      jumpAction.clampWhenFinished = true;
+      // 滞空用 Jump_Loop 循环片段，0.61s 的滞空里播完约一组收腿动作
+      jumpAction.setEffectiveTimeScale(JUMP_TIME_SCALE);
+    }
+
+    let landAction: THREE.AnimationAction | null = null;
+    if (clips.land) {
+      landAction = mixer.clipAction(clips.land);
+      landAction.play();
+      landAction.setEffectiveWeight(0);
+      // 落地缓冲只取前半段，压到 0.5s，落地瞬间读起来更利落
+      landAction.setEffectiveTimeScale(clips.land.duration / LAND_TIME);
+      landAction.setLoop(THREE.LoopOnce, 1);
+      landAction.clampWhenFinished = true;
     }
 
     mixerRef.current = mixer;
     walkActionRef.current = walkAction;
     idleActionRef.current = idleAction;
     jumpActionRef.current = jumpAction;
+    landActionRef.current = landAction;
 
     return () => {
       mixer.stopAllAction();
@@ -216,8 +184,9 @@ function RunnerModel({
       walkActionRef.current = null;
       idleActionRef.current = null;
       jumpActionRef.current = null;
+      landActionRef.current = null;
     };
-  }, [scene, walkClip, jumpClip, mixerRef, walkActionRef, idleActionRef, jumpActionRef]);
+  }, [scene, clips, mixerRef, walkActionRef, idleActionRef, jumpActionRef, landActionRef]);
 
   return (
     <group scale={prepared.scale} position={[0, prepared.offsetY, 0]}>
@@ -259,8 +228,12 @@ export function PlayerAvatar() {
   const walkActionRef = useRef<THREE.AnimationAction | null>(null);
   const idleActionRef = useRef<THREE.AnimationAction | null>(null);
   const jumpActionRef = useRef<THREE.AnimationAction | null>(null);
+  const landActionRef = useRef<THREE.AnimationAction | null>(null);
   const walkBlend = useRef(0);
   const jumpBlend = useRef(0);
+  const landBlend = useRef(0);
+  /** 落地缓冲已播放的时长；-1 表示当前没有在播 */
+  const landTimer = useRef(-1);
   const keys = useRef<Set<string>>(new Set());
   const growth = useRef(0);
   const rimLightRef = useRef<THREE.PointLight>(null);
@@ -337,8 +310,12 @@ export function PlayerAvatar() {
       verticalSpeed.current = 0;
       grounded.current = true;
       jumpBlend.current = 0;
+      landBlend.current = 0;
+      landTimer.current = -1;
       return;
     }
+
+    const wasAirborne = !grounded.current;
 
     // 空格起跳 + 重力落地
     if (jumpQueued.current) {
@@ -346,7 +323,7 @@ export function PlayerAvatar() {
       if (grounded.current) {
         verticalSpeed.current = JUMP_SPEED;
         grounded.current = false;
-        // 从第一帧重新播放加速后的跳跃动画
+        // 从第一帧重新播放滞空循环
         jumpActionRef.current?.reset().play();
       }
     }
@@ -359,6 +336,7 @@ export function PlayerAvatar() {
         grounded.current = true;
       }
     }
+    const justLanded = wasAirborne && grounded.current;
 
     // 以相机的水平朝向为「前」
     camera.getWorldDirection(forward);
@@ -399,11 +377,12 @@ export function PlayerAvatar() {
       group.position.copy(player.position);
     }
 
-    // 走路 / 跳跃 / 站立三段动作按状态平滑混合：
-    // 滞空时跳跃动画接管，落地后与行走 / 站姿交叉淡出，不会定格在迈步或滞空姿势。
+    // 待机 / 移动 / 滞空 / 落地缓冲四段动作平滑混合。
+    // 落地时播一段 Jump_Land 作为缓冲，随后淡回移动或待机，不会定格在收腿姿势。
     const walkAction = walkActionRef.current;
     const idleAction = idleActionRef.current;
     const jumpAction = jumpActionRef.current;
+    const landAction = landActionRef.current;
     const mixer = mixerRef.current;
     if (walkAction && idleAction) {
       const airborne = !grounded.current;
@@ -413,13 +392,29 @@ export function PlayerAvatar() {
       jumpBlend.current +=
         ((airborne ? 1 : 0) - jumpBlend.current) * (1 - Math.exp(-delta * 18));
 
+      if (justLanded) {
+        landTimer.current = 0;
+        landAction?.reset().play();
+      }
+      if (landTimer.current >= 0) {
+        landTimer.current += delta;
+        if (landTimer.current > LAND_TIME) landTimer.current = -1;
+      }
+      const landTarget =
+        landTimer.current >= 0 && landTimer.current < LAND_TIME * 0.55 ? 1 : 0;
+      landBlend.current +=
+        (landTarget - landBlend.current) * (1 - Math.exp(-delta * 16));
+
       const walkWeight = walkBlend.current < 0.005 ? 0 : walkBlend.current;
       const jumpWeight = jumpBlend.current < 0.005 ? 0 : jumpBlend.current;
+      const landWeight = landBlend.current < 0.005 ? 0 : landBlend.current;
+      const locoWeight = Math.max(0, 1 - jumpWeight - landWeight);
 
-      walkAction.setEffectiveWeight(walkWeight * (1 - jumpWeight));
-      walkAction.setEffectiveTimeScale(walking && !airborne ? 1 : 0);
-      idleAction.setEffectiveWeight((1 - walkWeight) * (1 - jumpWeight));
+      walkAction.setEffectiveWeight(walkWeight * locoWeight);
+      walkAction.setEffectiveTimeScale(walking && !airborne ? RUN_TIME_SCALE : 0);
+      idleAction.setEffectiveWeight((1 - walkWeight) * locoWeight);
       if (jumpAction) jumpAction.setEffectiveWeight(jumpWeight);
+      if (landAction) landAction.setEffectiveWeight(landWeight);
     }
     if (mixer) mixer.update(delta);
   });
@@ -441,6 +436,7 @@ export function PlayerAvatar() {
             walkActionRef={walkActionRef}
             idleActionRef={idleActionRef}
             jumpActionRef={jumpActionRef}
+            landActionRef={landActionRef}
           />
         </Suspense>
       </group>
@@ -449,4 +445,3 @@ export function PlayerAvatar() {
 }
 
 useGLTF.preload(MODEL_URL);
-useGLTF.preload(JUMP_URL);
