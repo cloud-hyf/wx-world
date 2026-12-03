@@ -118,7 +118,11 @@ export function CameraRig() {
       lastX = event.clientX;
       lastY = event.clientY;
       // 捕获指针，拖出画布甚至拖到 HUD 上也仍然算这次拖拽
-      canvas.setPointerCapture?.(event.pointerId);
+      try {
+        canvas.setPointerCapture?.(event.pointerId);
+      } catch {
+        // 指针已失效时捕获会抛错，忽略即可，拖拽仍按坐标增量计算
+      }
     };
 
     const stopDrag = (event: PointerEvent) => {
@@ -133,19 +137,24 @@ export function CameraRig() {
     };
 
     const onMouseMove = (event: MouseEvent) => {
-      if (document.pointerLockElement === canvas) {
-        if (altHeld.current) return;
-        // 刚锁定时偶尔会跳一下，跳过第一帧并限制单帧位移
-        if (skipNextMove) {
-          skipNextMove = false;
-          return;
-        }
-        applyLook(
-          THREE.MathUtils.clamp(event.movementX, -120, 120),
-          THREE.MathUtils.clamp(event.movementY, -120, 120),
-        );
+      // 指针锁定时用原生 mouse 事件读取 movementX / movementY
+      if (document.pointerLockElement !== canvas) return;
+      if (altHeld.current) return;
+      // 刚锁定时偶尔会跳一下，跳过第一帧并限制单帧位移
+      if (skipNextMove) {
+        skipNextMove = false;
         return;
       }
+      applyLook(
+        THREE.MathUtils.clamp(event.movementX, -120, 120),
+        THREE.MathUtils.clamp(event.movementY, -120, 120),
+      );
+    };
+
+    // 未锁定时的拖拽用 pointermove：指针被 capture 到画布后，
+    // 浏览器仍会把 pointermove 冒泡到 document，拖出画布也不会中断。
+    const onPointerMove = (event: PointerEvent) => {
+      if (document.pointerLockElement === canvas) return;
       if (!dragging) return;
       applyLook(event.clientX - lastX, event.clientY - lastY);
       lastX = event.clientX;
@@ -199,6 +208,7 @@ export function CameraRig() {
 
     document.addEventListener("click", onClick);
     document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("pointermove", onPointerMove);
     document.addEventListener("pointerup", stopDrag);
     document.addEventListener("pointercancel", stopDrag);
     document.addEventListener("pointerlockchange", onPointerLockChange);
@@ -211,6 +221,7 @@ export function CameraRig() {
     return () => {
       document.removeEventListener("click", onClick);
       document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerup", stopDrag);
       document.removeEventListener("pointercancel", stopDrag);
       document.removeEventListener("pointerlockchange", onPointerLockChange);
