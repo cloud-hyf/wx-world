@@ -122,16 +122,16 @@ export function HudOverlay() {
             <>
               <div>移动鼠标 · 环绕观察</div>
               {finePointer && <div>滚轮 · 推近拉远</div>}
-              <div>WASD · 移动</div>
-              <div>Shift · 冲刺　J · 攻击</div>
+              <div>WASD · 单击走 / 双击跑 / 三击冲刺</div>
+              <div>Shift + 方向 · 翻滚　J · 攻击</div>
               <div>Alt · 释放光标</div>
             </>
           ) : (
             <>
               <div>左/右键拖拽 · 环绕观察</div>
               {finePointer && <div>滚轮 · 推近拉远</div>}
-              <div>WASD · 移动（S 后退）</div>
-              <div>Shift · 冲刺　J · 攻击</div>
+              <div>WASD · 单击走 / 双击跑 / 三击冲刺</div>
+              <div>Shift + 方向 · 翻滚　J · 攻击</div>
               <div>V · 切换操作模式</div>
             </>
           )

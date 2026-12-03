@@ -24,6 +24,18 @@ function findClip(
   return clips.find((clip) => clip.name === name) ?? null;
 }
 
+/** 方向键集合：用于判断「Shift + 方向」是否成立 */
+const DIRECTION_CODES = [
+  "KeyW",
+  "KeyA",
+  "KeyS",
+  "KeyD",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+];
+
 /**
  * 把一次键盘事件归一到 WASD / 方向键的规范码。
  *
@@ -68,6 +80,14 @@ const RUN_TIME_SCALE = 1.8;
 /** 常规行走速度与动画倍速（Walk_Loop 一个循环 1.33s） */
 const WALK_SPEED = 2.8;
 const WALK_TIME_SCALE = 1.6;
+/** 中速跑：Jog_Fwd_Loop 一个循环 0.93s */
+const JOG_SPEED = 4.8;
+const JOG_TIME_SCALE = 1.5;
+/** 连按方向键的判定窗口：320ms 内再按一次即升一档（走 → 跑 → 冲刺） */
+const TAP_WINDOW = 320;
+/** 翻滚：位移距离与过程时长（Roll 原片 1.47s，按 2.2 倍速压到 0.65s） */
+const ROLL_DISTANCE = 4.2;
+const ROLL_TIME = 0.65;
 /** 滞空动画播放倍速，0.61s 的滞空里刚好完成一组收腿循环 */
 const JUMP_TIME_SCALE = 1.3;
 /** 落地缓冲动作压到的时长，之后淡回行走 / 待机 */
@@ -93,18 +113,22 @@ function approachAngle(current: number, target: number, k: number): number {
 function RunnerModel({
   mixerRef,
   walkActionRef,
+  jogActionRef,
   runActionRef,
   idleActionRef,
   jumpActionRef,
   landActionRef,
+  rollActionRef,
   attackActionsRef,
 }: {
   mixerRef: MutableRefObject<THREE.AnimationMixer | null>;
   walkActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  jogActionRef: MutableRefObject<THREE.AnimationAction | null>;
   runActionRef: MutableRefObject<THREE.AnimationAction | null>;
   idleActionRef: MutableRefObject<THREE.AnimationAction | null>;
   jumpActionRef: MutableRefObject<THREE.AnimationAction | null>;
   landActionRef: MutableRefObject<THREE.AnimationAction | null>;
+  rollActionRef: MutableRefObject<THREE.AnimationAction | null>;
   attackActionsRef: MutableRefObject<{
     jab: THREE.AnimationAction;
     cross: THREE.AnimationAction;
@@ -143,17 +167,18 @@ function RunnerModel({
   // UAL1 的动画全部是原地动画（root 骨骼全程为 0），位移完全交给代码驱动，
   // 因此不需要像之前的 Mixamo 素材那样剔除根骨骼位移轨道。
   const clips = useMemo(() => {
-    // 常规移动用 Walk_Loop，按 Shift 冲刺时切到 Sprint_Loop（缺省退回 Jog）
+    // 单击方向键走、双击跑、三击冲刺，三档各用一条循环动画
     const walk = findClip(animations, "Walk_Loop");
-    const run =
-      findClip(animations, "Sprint_Loop") ?? findClip(animations, "Jog_Fwd_Loop");
+    const jog = findClip(animations, "Jog_Fwd_Loop");
+    const run = findClip(animations, "Sprint_Loop");
     const idle = findClip(animations, "Idle_Loop");
     const jump = findClip(animations, "Jump_Loop");
     const land = findClip(animations, "Jump_Land");
+    const roll = findClip(animations, "Roll");
     // 徒手连段：直拳 / 摆拳
     const jab = findClip(animations, "Punch_Jab");
     const cross = findClip(animations, "Punch_Cross");
-    return { walk, run, idle, jump, land, jab, cross };
+    return { walk, jog, run, idle, jump, land, roll, jab, cross };
   }, [animations]);
 
   useEffect(() => {
@@ -164,6 +189,13 @@ function RunnerModel({
     walkAction.play();
     walkAction.setEffectiveWeight(0);
     walkAction.setEffectiveTimeScale(0);
+
+    const jogAction = clips.jog ? mixer.clipAction(clips.jog) : null;
+    if (jogAction) {
+      jogAction.play();
+      jogAction.setEffectiveWeight(0);
+      jogAction.setEffectiveTimeScale(0);
+    }
 
     const runAction = clips.run ? mixer.clipAction(clips.run) : null;
     if (runAction) {
@@ -196,6 +228,17 @@ function RunnerModel({
       landAction.clampWhenFinished = true;
     }
 
+    let rollAction: THREE.AnimationAction | null = null;
+    if (clips.roll) {
+      rollAction = mixer.clipAction(clips.roll);
+      rollAction.play();
+      rollAction.setEffectiveWeight(0);
+      // 1.47s 的原片压到 0.65s，和翻滚位移时长对齐
+      rollAction.setEffectiveTimeScale(clips.roll.duration / ROLL_TIME);
+      rollAction.setLoop(THREE.LoopOnce, 1);
+      rollAction.clampWhenFinished = true;
+    }
+
     let attackActions: { jab: THREE.AnimationAction; cross: THREE.AnimationAction } | null = null;
     if (clips.jab && clips.cross) {
       const jab = mixer.clipAction(clips.jab);
@@ -211,10 +254,12 @@ function RunnerModel({
 
     mixerRef.current = mixer;
     walkActionRef.current = walkAction;
+    jogActionRef.current = jogAction;
     runActionRef.current = runAction;
     idleActionRef.current = idleAction;
     jumpActionRef.current = jumpAction;
     landActionRef.current = landAction;
+    rollActionRef.current = rollAction;
     attackActionsRef.current = attackActions;
 
     return () => {
@@ -222,10 +267,12 @@ function RunnerModel({
       mixer.uncacheRoot(scene);
       mixerRef.current = null;
       walkActionRef.current = null;
+      jogActionRef.current = null;
       runActionRef.current = null;
       idleActionRef.current = null;
       jumpActionRef.current = null;
       landActionRef.current = null;
+      rollActionRef.current = null;
       attackActionsRef.current = null;
     };
   }, [
@@ -233,10 +280,12 @@ function RunnerModel({
     clips,
     mixerRef,
     walkActionRef,
+    jogActionRef,
     runActionRef,
     idleActionRef,
     jumpActionRef,
     landActionRef,
+    rollActionRef,
     attackActionsRef,
   ]);
 
@@ -278,20 +327,30 @@ export function PlayerAvatar() {
   const groupRef = useRef<THREE.Group>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const walkActionRef = useRef<THREE.AnimationAction | null>(null);
+  const jogActionRef = useRef<THREE.AnimationAction | null>(null);
   const runActionRef = useRef<THREE.AnimationAction | null>(null);
   const idleActionRef = useRef<THREE.AnimationAction | null>(null);
   const jumpActionRef = useRef<THREE.AnimationAction | null>(null);
   const landActionRef = useRef<THREE.AnimationAction | null>(null);
+  const rollActionRef = useRef<THREE.AnimationAction | null>(null);
   const attackActionsRef = useRef<{
     jab: THREE.AnimationAction;
     cross: THREE.AnimationAction;
   } | null>(null);
   const walkBlend = useRef(0);
-  const runBlend = useRef(0);
   const jumpBlend = useRef(0);
   const landBlend = useRef(0);
   /** 落地缓冲已播放的时长；-1 表示当前没有在播 */
   const landTimer = useRef(-1);
+  /** 移动档位：1 走 / 2 跑 / 3 冲刺；gaitBlend 是档位之间的平滑值 */
+  const gait = useRef(1);
+  const gaitBlend = useRef(1);
+  const tapState = useRef(new Map<string, { count: number; at: number }>());
+  /** 翻滚状态 */
+  const rollQueued = useRef(false);
+  const rolling = useRef(false);
+  const rollTime = useRef(0);
+  const rollBlend = useRef(0);
   /** 攻击连段状态 */
   const attackQueued = useRef(false);
   const comboQueued = useRef(false);
@@ -311,6 +370,7 @@ export function PlayerAvatar() {
   const forward = useMemo(() => new THREE.Vector3(), []);
   const right = useMemo(() => new THREE.Vector3(), []);
   const move = useMemo(() => new THREE.Vector3(), []);
+  const rollDir = useMemo(() => new THREE.Vector3(), []);
   const rimDir = useMemo(() => new THREE.Vector3(), []);
 
   useEffect(() => {
@@ -323,11 +383,31 @@ export function PlayerAvatar() {
       }
       const code = normalizeKey(event);
       if (!code) return;
+      if (code === "ShiftLeft" || code === "ShiftRight") {
+        // Shift：必须配合方向键才翻滚；先按 Shift 再按方向键同样生效
+        keys.current.add(code);
+        if (!event.repeat && DIRECTION_CODES.some((key) => keys.current.has(key))) {
+          rollQueued.current = true;
+        }
+        return;
+      }
       if (code === "Space") {
         // 空格只用来起跳，顺便阻止页面滚动
         event.preventDefault();
         if (!event.repeat) jumpQueued.current = true;
         return;
+      }
+      // 方向键连按分档：单击走、双击跑、三击冲刺
+      if (!event.repeat) {
+        const now = performance.now();
+        const prev = tapState.current.get(code);
+        const count = prev && now - prev.at <= TAP_WINDOW ? prev.count + 1 : 1;
+        tapState.current.set(code, { count, at: now });
+        gait.current = Math.min(count, 3);
+        // 按住 Shift 时按方向键 → 翻滚
+        if (keys.current.has("ShiftLeft") || keys.current.has("ShiftRight")) {
+          rollQueued.current = true;
+        }
       }
       keys.current.add(code);
     };
@@ -389,6 +469,11 @@ export function PlayerAvatar() {
       attackBlend.current = 0;
       comboQueued.current = false;
       activeAttack.current = null;
+      rolling.current = false;
+      rollQueued.current = false;
+      rollBlend.current = 0;
+      gait.current = 1;
+      gaitBlend.current = 1;
       return;
     }
 
@@ -397,7 +482,7 @@ export function PlayerAvatar() {
     // 空格起跳 + 重力落地
     if (jumpQueued.current) {
       jumpQueued.current = false;
-      if (grounded.current && !attacking.current) {
+      if (grounded.current && !attacking.current && !rolling.current) {
         verticalSpeed.current = JUMP_SPEED;
         grounded.current = false;
         // 从第一帧重新播放滞空循环
@@ -424,11 +509,43 @@ export function PlayerAvatar() {
 
     move.set(0, 0, 0);
     const pressed = keys.current;
-    const sprinting = pressed.has("ShiftLeft") || pressed.has("ShiftRight");
     if (pressed.has("KeyW") || pressed.has("ArrowUp")) move.add(forward);
     if (pressed.has("KeyS") || pressed.has("ArrowDown")) move.sub(forward);
     if (pressed.has("KeyD") || pressed.has("ArrowRight")) move.add(right);
     if (pressed.has("KeyA") || pressed.has("ArrowLeft")) move.sub(right);
+
+    const hasMoveInput = move.lengthSq() > 1e-6;
+    if (hasMoveInput) move.normalize();
+
+    // —— 翻滚（Shift + 方向）：优先级最高，期间锁住移动与攻击 ——
+    if (rollQueued.current) {
+      rollQueued.current = false;
+      if (grounded.current && !attacking.current && !rolling.current) {
+        if (hasMoveInput) {
+          rollDir.copy(move);
+        } else if (group) {
+          // 没有方向输入时朝当前面朝方向翻滚
+          rollDir.set(Math.sin(group.rotation.y), 0, Math.cos(group.rotation.y));
+        }
+        rollDir.y = 0;
+        if (rollDir.lengthSq() > 1e-6) {
+          rollDir.normalize();
+          rolling.current = true;
+          rollTime.current = 0;
+          rollActionRef.current?.reset().play();
+          if (group) group.rotation.y = Math.atan2(rollDir.x, rollDir.z);
+        }
+      }
+    }
+    if (rolling.current) {
+      rollTime.current += delta;
+      // 速度从高到底衰减，积分后正好滚出 ROLL_DISTANCE
+      const t = Math.min(rollTime.current / ROLL_TIME, 1);
+      const speed = ((2 * ROLL_DISTANCE) / ROLL_TIME) * (1 - t);
+      player.position.addScaledVector(rollDir, speed * delta);
+      clampToPlaza(player.position);
+      if (rollTime.current >= ROLL_TIME) rolling.current = false;
+    }
 
     // —— 徒手攻击：J 起手，攻击中再按可衔接下一段 ——
     const startAttack = () => {
@@ -447,7 +564,7 @@ export function PlayerAvatar() {
 
     if (attackQueued.current) {
       attackQueued.current = false;
-      if (grounded.current) {
+      if (grounded.current && !rolling.current) {
         if (!attacking.current) {
           startAttack();
         } else if (attackTime.current > attackDuration.current * 0.35) {
@@ -466,11 +583,11 @@ export function PlayerAvatar() {
       }
     }
 
-    const walking = move.lengthSq() > 1e-6;
+    const walking = hasMoveInput && !rolling.current;
 
     if (walking && !attacking.current) {
-      move.normalize();
-      const speed = sprinting ? PLAYER_SPEED : WALK_SPEED;
+      const speed =
+        gait.current >= 3 ? PLAYER_SPEED : gait.current === 2 ? JOG_SPEED : WALK_SPEED;
       player.position.addScaledVector(move, speed * delta);
       clampToPlaza(player.position);
     }
@@ -479,7 +596,7 @@ export function PlayerAvatar() {
     // - 动作模式：角色朝移动方向转身（WASD 相对镜头）
     // - 经典模式：角色始终面向镜头正前方，A/D 侧移、S 后退
     if (group) {
-      if (controlMode === "classic") {
+      if (controlMode === "classic" && !rolling.current) {
         const targetYaw = Math.atan2(forward.x, forward.z);
         group.rotation.y = approachAngle(
           group.rotation.y,
@@ -494,10 +611,12 @@ export function PlayerAvatar() {
 
     // 待机 / 走 / 跑 / 滞空 / 落地 / 攻击按权重混合，总和始终归一，不会闪 A-pose。
     const walkAction = walkActionRef.current;
+    const jogAction = jogActionRef.current;
     const runAction = runActionRef.current;
     const idleAction = idleActionRef.current;
     const jumpAction = jumpActionRef.current;
     const landAction = landActionRef.current;
+    const rollAction = rollActionRef.current;
     const attackActions = attackActionsRef.current;
     const mixer = mixerRef.current;
     if (walkAction && idleAction) {
@@ -506,8 +625,9 @@ export function PlayerAvatar() {
 
       const walkTarget = moving ? 1 : 0;
       walkBlend.current += (walkTarget - walkBlend.current) * (1 - Math.exp(-delta * 10));
-      runBlend.current +=
-        ((sprinting && moving ? 1 : 0) - runBlend.current) * (1 - Math.exp(-delta * 12));
+      // 档位 1/2/3 之间平滑过渡，避免走跑切换时硬切
+      gaitBlend.current +=
+        (gait.current - gaitBlend.current) * (1 - Math.exp(-delta * 12));
       jumpBlend.current +=
         ((airborne ? 1 : 0) - jumpBlend.current) * (1 - Math.exp(-delta * 18));
 
@@ -532,16 +652,39 @@ export function PlayerAvatar() {
         activeAttack.current = null;
       }
 
+      // 翻滚权重
+      rollBlend.current +=
+        ((rolling.current ? 1 : 0) - rollBlend.current) * (1 - Math.exp(-delta * 22));
+
       const walkWeight = walkBlend.current < 0.005 ? 0 : walkBlend.current;
       const jumpWeight = jumpBlend.current < 0.005 ? 0 : jumpBlend.current;
       const landWeight = landBlend.current < 0.005 ? 0 : landBlend.current;
       const attackWeight = attackBlend.current < 0.005 ? 0 : attackBlend.current;
-      const locoWeight = Math.max(0, 1 - jumpWeight - landWeight - attackWeight);
-      // 没有跑步片段时，走跑混合权重全部给走路
-      const runRatio = runAction ? runBlend.current : 0;
+      const rollWeight = rollBlend.current < 0.005 ? 0 : rollBlend.current;
+      const locoWeight = Math.max(
+        0,
+        1 - jumpWeight - landWeight - attackWeight - rollWeight,
+      );
 
-      walkAction.setEffectiveWeight(walkWeight * (1 - runRatio) * locoWeight);
+      // 三档移动权重：b=1 全走，b=2 全跑，b=3 全冲刺
+      const b = gaitBlend.current;
+      let walkRatio = 0;
+      let jogRatio = 0;
+      let runRatio = 0;
+      if (b <= 2) {
+        walkRatio = Math.max(0, 2 - b);
+        jogRatio = Math.max(0, b - 1);
+      } else {
+        jogRatio = Math.max(0, 3 - b);
+        runRatio = Math.max(0, b - 2);
+      }
+
+      walkAction.setEffectiveWeight(walkWeight * walkRatio * locoWeight);
       walkAction.setEffectiveTimeScale(moving ? WALK_TIME_SCALE : 0);
+      if (jogAction) {
+        jogAction.setEffectiveWeight(walkWeight * jogRatio * locoWeight);
+        jogAction.setEffectiveTimeScale(moving ? JOG_TIME_SCALE : 0);
+      }
       if (runAction) {
         runAction.setEffectiveWeight(walkWeight * runRatio * locoWeight);
         runAction.setEffectiveTimeScale(moving ? RUN_TIME_SCALE : 0);
@@ -549,6 +692,7 @@ export function PlayerAvatar() {
       idleAction.setEffectiveWeight((1 - walkWeight) * locoWeight);
       if (jumpAction) jumpAction.setEffectiveWeight(jumpWeight);
       if (landAction) landAction.setEffectiveWeight(landWeight);
+      if (rollAction) rollAction.setEffectiveWeight(rollWeight);
       if (attackActions) {
         attackActions.jab.setEffectiveWeight(
           activeAttack.current === attackActions.jab ? attackWeight : 0,
@@ -576,10 +720,12 @@ export function PlayerAvatar() {
           <RunnerModel
             mixerRef={mixerRef}
             walkActionRef={walkActionRef}
+            jogActionRef={jogActionRef}
             runActionRef={runActionRef}
             idleActionRef={idleActionRef}
             jumpActionRef={jumpActionRef}
             landActionRef={landActionRef}
+            rollActionRef={rollActionRef}
             attackActionsRef={attackActionsRef}
           />
         </Suspense>
